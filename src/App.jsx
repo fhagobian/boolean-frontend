@@ -1,5 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import { createClient } from "@supabase/supabase-js";
+import L from "leaflet";
+import "leaflet/dist/leaflet.css";
 
 const supabase = createClient(
   import.meta.env.VITE_SUPABASE_URL,
@@ -692,6 +694,193 @@ const BtnVolver = ({onClick, label="← VOLVER"}) => (
 // que la app esté instalada) — son avisos que aparecen mientras la
 // persona está logueada con la app abierta, usando la misma
 // tecnología de tiempo real que ya usa el chat.
+// ─── COMPARTIR UBICACIÓN — solo Técnico, mientras la app está abierta ──
+// Usa la ubicación del navegador (GPS del celular) y la sube a Supabase
+// cada ~10 segundos. Es el mismo mecanismo de tiempo real que el chat,
+// aplicado a una tabla de posiciones en vez de mensajes.
+const CompartirUbicacion = ({perfil}) => {
+  const esTecnico = perfil?.rol==="TECNICO";
+  const miId = perfil?.auth_id || perfil?.id;
+  const [compartiendo, setCompartiendo] = useState(true);
+  const [error, setError] = useState(null);
+  const ultimoEnvioRef = useRef(0);
+  const watchIdRef = useRef(null);
+
+  useEffect(()=>{
+    if(!esTecnico || !miId || !compartiendo) return;
+    if(!("geolocation" in navigator)){
+      setError("Este dispositivo no permite compartir ubicación");
+      return;
+    }
+
+    watchIdRef.current = navigator.geolocation.watchPosition(
+      (pos)=>{
+        const ahora = Date.now();
+        // Throttle: no escribir más de una vez cada ~10 segundos,
+        // aunque el GPS avise cambios más seguido.
+        if(ahora - ultimoEnvioRef.current < 10000) return;
+        ultimoEnvioRef.current = ahora;
+        supabase.from("ubicaciones_tecnico").upsert({
+          tecnico_id: miId,
+          lat: pos.coords.latitude,
+          lng: pos.coords.longitude,
+          precision_m: pos.coords.accuracy,
+          compartiendo: true,
+          actualizado_at: new Date().toISOString(),
+        }, {onConflict:"tecnico_id"}).then(({error})=>{ if(error) setError(error.message); });
+      },
+      (err)=>{ setError("No se pudo acceder a la ubicación — revisá los permisos del navegador"); },
+      {enableHighAccuracy:true, maximumAge:10000, timeout:15000}
+    );
+
+    return ()=>{
+      if(watchIdRef.current!=null) navigator.geolocation.clearWatch(watchIdRef.current);
+    };
+  },[esTecnico, miId, compartiendo]);
+
+  // Al dejar de compartir (toggle apagado), avisar en la base para
+  // que el mapa del Director lo muestre como "sin compartir" en vez
+  // de mostrar una posición vieja como si fuera actual.
+  useEffect(()=>{
+    if(!esTecnico || !miId || compartiendo) return;
+    supabase.from("ubicaciones_tecnico").update({compartiendo:false}).eq("tecnico_id",miId);
+  },[compartiendo, esTecnico, miId]);
+
+  if(!esTecnico) return null;
+
+  return (
+    <div style={{position:"fixed",bottom:80,left:12,zIndex:150,display:"flex",alignItems:"center",gap:8,
+      background:B.card,border:`1px solid ${B.border}`,padding:"6px 12px",borderRadius:20,fontSize:11}}>
+      <Dot c={compartiendo?B.green:B.t3} pulse={compartiendo} s={7}/>
+      <span style={{color:compartiendo?B.t2:B.t3}}>{compartiendo?"Compartiendo ubicación":"Ubicación pausada"}</span>
+      <button onClick={()=>setCompartiendo(v=>!v)}
+        style={{background:"none",border:"none",color:B.orange,fontSize:10,fontWeight:700,cursor:"pointer",padding:0}}>
+        {compartiendo?"PAUSAR":"REANUDAR"}
+      </button>
+      {error && <span title={error} style={{color:B.red,fontSize:10,maxWidth:160,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>⚠ No se pudo enviar</span>}
+    </div>
+  );
+};
+
+
+// ─── MAPA EN VIVO — solo Director, por ahora ────────────────────
+// Leaflet + OpenStreetMap (gratis, sin clave) + Supabase Realtime
+// para que los puntos se muevan solos en cuanto un técnico actualiza
+// su posición — mismo mecanismo que ya usa el chat.
+const COLORES_MARCADOR = [B.orange, B.blue, B.green, B.purple, B.teal, B.yellow, B.red];
+
+const MapaEnVivo = ({toast}) => {
+  const mapaRef = useRef(null);
+  const contenedorRef = useRef(null);
+  const marcadoresRef = useRef({}); // tecnico_id -> marcador Leaflet
+  const [tecnicos, setTecnicos] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [activos, setActivos] = useState(0);
+
+  // Inicializar el mapa una sola vez
+  useEffect(()=>{
+    if(!contenedorRef.current || mapaRef.current) return;
+    if(!L){ toast("Falta cargar la librería de mapas (Leaflet)"); return; }
+    mapaRef.current = L.map(contenedorRef.current).setView([-32.5, -55.8], 7); // centro aprox. Uruguay
+    L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+      attribution: "© OpenStreetMap contributors", maxZoom: 19,
+    }).addTo(mapaRef.current);
+    return ()=>{ if(mapaRef.current){ mapaRef.current.remove(); mapaRef.current=null; } };
+  },[]);
+
+  const iconoPara = (color, inicial) => L.divIcon({
+    className: "",
+    html: `<div style="width:34px;height:34px;border-radius:50%;background:${color};border:3px solid #fff;
+      display:flex;align-items:center;justify-content:center;color:#fff;font-weight:900;font-size:13px;
+      font-family:sans-serif;box-shadow:0 2px 8px rgba(0,0,0,.4)">${inicial}</div>`,
+    iconSize: [34,34], iconAnchor: [17,17],
+  });
+
+  const actualizarMarcador = (tec, ubic) => {
+    if(!L || !mapaRef.current || !ubic?.lat || !ubic?.compartiendo) {
+      // Sin ubicación activa: si tenía marcador, lo saca del mapa
+      if(marcadoresRef.current[tec.id]){
+        marcadoresRef.current[tec.id].remove();
+        delete marcadoresRef.current[tec.id];
+      }
+      return;
+    }
+    const color = COLORES_MARCADOR[tec._colorIdx % COLORES_MARCADOR.length];
+    const inicial = (tec.nombre||"?")[0].toUpperCase();
+    const pos = [ubic.lat, ubic.lng];
+    if(marcadoresRef.current[tec.id]){
+      marcadoresRef.current[tec.id].setLatLng(pos);
+    } else {
+      const m = L.marker(pos, {icon: iconoPara(color, inicial)}).addTo(mapaRef.current);
+      m.bindPopup(`<b>${tec.nombre} ${tec.apellido}</b><br/>${tec.empresa_codigo||""}`);
+      marcadoresRef.current[tec.id] = m;
+    }
+  };
+
+  const cargar = async () => {
+    setLoading(true);
+    const {data: tecs} = await supabase.from("usuarios").select("*")
+      .eq("rol","TECNICO").eq("activo",true);
+    const {data: ubics} = await supabase.from("ubicaciones_tecnico").select("*");
+    const ubicPorId = {}; (ubics||[]).forEach(u=>{ ubicPorId[u.tecnico_id]=u; });
+
+    const tecsConColor = (tecs||[]).map((t,i)=>({...t, _colorIdx:i}));
+    setTecnicos(tecsConColor);
+    setActivos(tecsConColor.filter(t=>ubicPorId[t.id]?.compartiendo).length);
+    setLoading(false);
+
+    // Esperar a que el mapa esté listo antes de plantar los marcadores
+    setTimeout(()=>{
+      tecsConColor.forEach(t=> actualizarMarcador(t, ubicPorId[t.id]));
+    }, 200);
+  };
+
+  useEffect(()=>{ cargar(); },[]);
+
+  // Suscripción en tiempo real — cuando cualquier técnico actualiza su
+  // posición, mover su marcador sin recargar nada más.
+  useEffect(()=>{
+    const sub = supabase.channel("mapa_ubicaciones_tecnico")
+      .on("postgres_changes",{event:"*",schema:"public",table:"ubicaciones_tecnico"},
+        payload=>{
+          const ubic = payload.new;
+          if(!ubic) return;
+          const tec = tecnicos.find(t=>t.id===ubic.tecnico_id);
+          if(tec) actualizarMarcador(tec, ubic);
+          setActivos(prev=>{
+            // recalcular contador de forma simple, recargando
+            return prev;
+          });
+        }
+      ).subscribe();
+    return ()=>{ supabase.removeChannel(sub); };
+  },[tecnicos]);
+
+  return (
+    <div style={{maxWidth:1100,padding:"0 0 40px"}}>
+      <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:16,flexWrap:"wrap",gap:10}}>
+        <div>
+          <div style={{fontSize:9,color:B.t3,fontWeight:700,letterSpacing:".18em"}}>MÓDULO DE</div>
+          <h1 style={{fontFamily:"'Orbitron',sans-serif",fontSize:18,fontWeight:900}}>MAPA EN VIVO</h1>
+        </div>
+        <div style={{display:"flex",alignItems:"center",gap:10}}>
+          <Dot c={B.green} pulse s={7}/>
+          <span style={{fontSize:11,color:B.t2}}>{activos} de {tecnicos.length} técnicos compartiendo ubicación</span>
+          <Bb label="↻" onClick={cargar} small ghost color={B.orange}/>
+        </div>
+      </div>
+      {loading && <div style={{display:"flex",justifyContent:"center",padding:40}}><Spin s={30}/></div>}
+      <div ref={contenedorRef} style={{width:"100%",height:600,background:B.card,border:`1px solid ${B.border}`,
+        borderRadius:4}}/>
+      <div style={{fontSize:10,color:B.t3,marginTop:10,lineHeight:1.6}}>
+        Los técnicos solo aparecen mientras tienen la app abierta y activaron "Compartir ubicación" —
+        es una limitación del navegador, no del sistema. Mapa © colaboradores de OpenStreetMap.
+      </div>
+    </div>
+  );
+};
+
+
 const NotificacionesRealtime = ({perfil, casos, toast, view}) => {
   const miId = perfil?.auth_id || perfil?.id;
   const esRolTecnico = perfil?.rol==="TECNICO";
@@ -870,6 +1059,7 @@ const Sidebar = ({view,setView,user,onLogout,casos,perfil,noLeidosChat}) => {
     {id:"logros",        icon:"★",  emoji:"🏆", label:"LOGROS",           roles:["DIRECTOR","REGIONAL","SUPERVISOR","TECNICO"]},
     {id:"usuarios",      icon:"👥", emoji:"👥", label:"USUARIOS",         roles:["DIRECTOR","REGIONAL"]},
     {id:"almacenes",     icon:"📦", emoji:"📦", label:"STOCK",            roles:["DIRECTOR","REGIONAL","SUPERVISOR","TECNICO"]},
+    {id:"mapa",          icon:"📍", emoji:"📍", label:"MAPA EN VIVO",     roles:["DIRECTOR"]},
     {id:"config",        icon:"⟲", emoji:"⚙️", label:"CONFIG",           roles:["DIRECTOR"]},
   ];
   const menu=MENU_COMPLETO.filter(m=>m.roles.includes(rol));
@@ -10013,7 +10203,7 @@ export default function App(){
     if(!perfil) return;
     if(casoDetalle) return; // no redirigir si hay un caso abierto
     const PERMISOS={
-      DIRECTOR:   ["mision","ruta","casos","nuevo","bulk","analitica","comunicaciones","logros","usuarios","almacenes","config","detalle"],
+      DIRECTOR:   ["mision","ruta","casos","nuevo","bulk","analitica","comunicaciones","logros","usuarios","almacenes","mapa","config","detalle"],
       REGIONAL:   ["mision","ruta","casos","nuevo","bulk","analitica","comunicaciones","logros","usuarios","almacenes","detalle"],
       SUPERVISOR: ["mision","ruta","casos","nuevo","bulk","analitica","comunicaciones","logros","almacenes","detalle"],
       TECNICO:    ["mision","ruta","casos","comunicaciones","logros","almacenes","detalle"],
@@ -10063,7 +10253,7 @@ export default function App(){
   const user=session.user;
   const rol=perfil?.rol||"DIRECTOR";
   const PERMISOS={
-    DIRECTOR:   ["mision","ruta","casos","nuevo","bulk","analitica","comunicaciones","logros","usuarios","almacenes","config","detalle"],
+    DIRECTOR:   ["mision","ruta","casos","nuevo","bulk","analitica","comunicaciones","logros","usuarios","almacenes","mapa","config","detalle"],
     REGIONAL:   ["mision","ruta","casos","nuevo","bulk","analitica","comunicaciones","logros","usuarios","almacenes","detalle"],
     SUPERVISOR: ["mision","ruta","casos","nuevo","bulk","analitica","comunicaciones","logros","almacenes","detalle"],
     TECNICO:    ["mision","ruta","casos","comunicaciones","logros","almacenes","detalle"],
@@ -10072,6 +10262,7 @@ export default function App(){
 
   return(
     <div className="app-root" style={{color:B.t1,fontFamily:"'Rajdhani',sans-serif"}}>
+      <CompartirUbicacion perfil={perfil}/>
       <NotificacionesRealtime perfil={perfil} casos={casos} toast={toast} view={view}/>
       <Ticker casos={casos} perfil={perfil}/>
       <div className="app-shell">
@@ -10139,6 +10330,7 @@ export default function App(){
           {view==="logros"&&<Logros user={user} toast={toast}/>}
           {view==="usuarios"&&<Usuarios user={user} perfil={perfil} toast={toast} casos={casos}/>}
           {view==="almacenes"&&<ModuloAlmacenes user={user} perfil={perfil} toast={toast}/>}
+          {view==="mapa"&&<MapaEnVivo toast={toast}/>}
           {view==="config"&&<Config user={user} perfil={perfil} toast={toast} minutosAntes={minutosAntes} setMinutosAntes={setMinutosAntes}/>}
         </main>
       </div>
