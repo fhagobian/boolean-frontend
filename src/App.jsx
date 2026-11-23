@@ -1016,9 +1016,11 @@ const Login = ({onLogin}) => {
   const [email,setEmail]=useState(""); const [pass,setPass]=useState("");
   const [loading,setL]=useState(false); const [err,setErr]=useState("");
   const go = async () => {
-    if(!email||!pass){setErr("Completá email y contraseña");return;}
+    if(!email||!pass){setErr("Completá usuario y contraseña");return;}
     setL(true);setErr("");
-    const {data,error}=await supabase.auth.signInWithPassword({email,password:pass});
+    // Usuarios sin correo real: se ingresa solo el nombre de usuario y se completa el dominio interno.
+    const login = email.trim().toLowerCase();
+    const {data,error}=await supabase.auth.signInWithPassword({email: login.includes("@") ? login : `${login}@boolean.local`,password:pass});
     if(error){setErr(error.message);setL(false);return;}
     onLogin(data.user);
   };
@@ -1030,7 +1032,7 @@ const Login = ({onLogin}) => {
           <div style={{width:220,height:2,background:`linear-gradient(90deg,transparent,${B.orange},${B.amber},transparent)`,margin:"12px auto 14px"}}/>
           <div style={{fontSize:11,color:B.t2,letterSpacing:".1em",textTransform:"uppercase"}}>La lógica detrás de toda la operación</div>
         </div>
-        <div style={{marginBottom:12}}><FL label="Email" req/><input className="field" type="email" placeholder="usuario@empresa.com" value={email} onChange={e=>setEmail(e.target.value)} onKeyDown={e=>e.key==="Enter"&&go()}/></div>
+        <div style={{marginBottom:12}}><FL label="Usuario o email" req/><input className="field" type="text" autoCapitalize="none" autoCorrect="off" placeholder="usuario" value={email} onChange={e=>setEmail(e.target.value)} onKeyDown={e=>e.key==="Enter"&&go()}/></div>
         <div style={{marginBottom:20}}><FL label="Contraseña" req/><input className="field" type="password" placeholder="••••••••" value={pass} onChange={e=>setPass(e.target.value)} onKeyDown={e=>e.key==="Enter"&&go()}/></div>
         {err&&<div style={{background:B.redDim,border:`1px solid ${B.red}33`,borderLeft:`3px solid ${B.red}`,padding:"9px 13px",marginBottom:14,fontSize:12,color:B.red}}>{err}</div>}
         <Bb label={loading?"INGRESANDO...":"INGRESAR AL SISTEMA"} onClick={go} disabled={loading} full/>
