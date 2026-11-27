@@ -138,14 +138,13 @@ const EscudoEquipo = ({escudo={}, color="#FF6B00", size=48}) => {
 };
 
 const EMPRESAS = [
-  {codigo:"TRANS",    nombre:"Trans",           color:"#FF6B00", deps:["Artigas","Rivera","Tacuarembó","Durazno","Cerro Largo"]},
   {codigo:"MAVILOR",  nombre:"Mavilor",         color:"#00A8FF", deps:["Salto","Paysandú"]},
-  {codigo:"TREDECIM", nombre:"Tredecim",        color:"#9B6DFF", deps:["Río Negro","Soriano","Colonia","Lavalleja","Rocha"]},
-  {codigo:"TEAMPOS",  nombre:"TeamPos",         color:"#00E87A", deps:["San José","Flores","Florida","Canelones Oeste"]},
-  {codigo:"PINVERDE", nombre:"Pin y Verde",     color:"#FFD020", deps:["Canelones Este"]},
+  {codigo:"TREDECIM", nombre:"Tredecim",        color:"#9B6DFF", deps:["Río Negro","Soriano","Colonia","Lavalleja","Rocha","Cerro Largo"]},
+  {codigo:"TEAMPOS",  nombre:"TeamPos",         color:"#00E87A", deps:["San José","Flores","Florida","Canelones Oeste","Durazno"]},
+  {codigo:"PINVERDE", nombre:"Pin y Verde",     color:"#FFD020", deps:["Canelones Este","Artigas","Rivera","Tacuarembó"]},
   {codigo:"GEOCOM",   nombre:"Geocom Maldonado",color:"#FF2040", deps:["Maldonado"]},
   {codigo:"MARINO",   nombre:"Mariño",          color:"#00D4B4", deps:["Treinta y Tres"]},
-  {codigo:"FISERV",   nombre:"Fiserv",          color:"#A855F7", deps:["Montevideo","Canelones"]},
+  {codigo:"FISERV",   nombre:"Fiserv",          color:"#A855F7", deps:["Montevideo","Canelones Metropolitana"]},
 ];
 
 const TIPOS_PROCESO = [
@@ -7595,137 +7594,396 @@ const Usuarios=({user,perfil,toast,casos})=>{
 };
 
 
-// ─── BULK UPLOAD ─────────────────────────────────────────────
+// ─── BULK UPLOAD (importador de exportaciones de SGTS) ───────
+const bkNorm = s => String(s??"").normalize("NFD").replace(/[̀-ͯ]/g,"").toLowerCase().replace(/[^a-z0-9]/g,"");
+const bkTxt  = v => (v==null || v instanceof Date) ? "" : String(v).trim();
+
+// Uruguay es UTC-3 todo el año: la hora local h equivale a h+3 en UTC.
+const bkMk = (y,mo,d,h,mi) => {
+  if(mo<1||mo>12||d<1||d>31) return null;
+  const dt = new Date(Date.UTC(y,mo-1,d,h+3,mi));
+  return isNaN(dt) ? null : dt;
+};
+const bkFecha = (v) => {
+  if(v instanceof Date && !isNaN(v)) return bkMk(v.getFullYear(),v.getMonth()+1,v.getDate(),v.getHours(),v.getMinutes());
+  if(typeof v==="number" && v>20000){
+    const dt = new Date(Math.round((v-25569)*86400*1000));
+    return bkMk(dt.getUTCFullYear(),dt.getUTCMonth()+1,dt.getUTCDate(),dt.getUTCHours(),dt.getUTCMinutes());
+  }
+  const s = String(v??"").trim();
+  if(!s) return null;
+  let m = s.match(/^(\d{1,2})[\/\-.](\d{1,2})[\/\-.](\d{2,4})(?:[ T,]+(\d{1,2}):(\d{2}))?/);
+  if(m){ let y=+m[3]; if(y<100) y+=2000; return bkMk(y,+m[2],+m[1],+(m[4]||0),+(m[5]||0)); }
+  m = s.match(/^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2}))?/);
+  if(m) return bkMk(+m[1],+m[2],+m[3],+(m[4]||0),+(m[5]||0));
+  return null;
+};
+
+// CSV / TSV / texto pegado desde Excel. Detecta el separador por la primera línea.
+const bkParseTexto = (texto) => {
+  const t = String(texto||"").replace(/^﻿/,"");
+  const primera = t.split(/\r?\n/)[0]||"";
+  const cuenta = c => primera.split(c).length-1;
+  const delim = [["\t",cuenta("\t")],[";",cuenta(";")],[",",cuenta(",")]].sort((a,b)=>b[1]-a[1])[0][0];
+  const filas=[]; let fila=[], cel="", q=false;
+  for(let i=0;i<t.length;i++){
+    const ch=t[i];
+    if(q){ if(ch==='"'){ if(t[i+1]==='"'){cel+='"';i++;} else q=false; } else cel+=ch; }
+    else if(ch==='"') q=true;
+    else if(ch===delim){ fila.push(cel); cel=""; }
+    else if(ch==="\n"||ch==="\r"){
+      if(ch==="\r"&&t[i+1]==="\n") i++;
+      fila.push(cel); cel="";
+      if(fila.some(c=>c.trim()!=="")) filas.push(fila);
+      fila=[];
+    } else cel+=ch;
+  }
+  fila.push(cel);
+  if(fila.some(c=>c.trim()!=="")) filas.push(fila);
+  if(filas.length<2) return [];
+  const heads = filas[0].map(h=>h.trim());
+  return filas.slice(1).map(f=>{ const o={}; heads.forEach((h,i)=>{ if(h) o[h]=(f[i]??"").trim(); }); return o; });
+};
+
+const bkDepto = (txt) => {
+  const n = bkNorm(txt);
+  return DEPARTAMENTOS_UY.find(d=>bkNorm(d)===n) || bkTxt(txt);
+};
+
+// Zonas operativas de un caso. Canelones se resuelve por localidad; si no se reconoce, es "dudoso".
+const bkZonas = (dep, loc) => {
+  if(dep==="Canelones"){
+    const l = bkNorm(loc);
+    if(l){
+      for(const [zona,locs] of Object.entries(LOCALIDADES_ZONA)){
+        if(locs.some(x=>bkNorm(x)===l)) return {zonas:[zona], dudoso:false};
+      }
+      for(const [zona,locs] of Object.entries(LOCALIDADES_ZONA)){
+        if(locs.some(x=>{const n=bkNorm(x); return l.includes(n)||n.includes(l);})) return {zonas:[zona], dudoso:false};
+      }
+    }
+    return {zonas:["Canelones Oeste","Canelones Este","Canelones Metropolitana"], dudoso:true};
+  }
+  return {zonas: dep?[dep]:[], dudoso:false};
+};
+
+const BK_TIPOS = {
+  SERVICIO_TECNICO:{ label:"Servicio Técnico",     icono:"🔧", conId:true,  filtraEstado:true,
+    criticas:["id","estado","departamento","creacion"] },
+  RETIRO:{           label:"Recupero de Terminal", icono:"🔄", conId:true,  filtraEstado:true,
+    criticas:["id","estado","departamento","creacion"] },
+  INSTALACION:{      label:"Instalaciones",        icono:"📦", conId:false, filtraEstado:false,
+    criticas:["terminal","departamento","fchcreacion"] },
+};
+
 const BulkUpload = ({ user, toast }) => {
-  const [csv, setCsv]         = useState("");
-  const [preview, setPreview] = useState([]);
-  const [loading, setLoading] = useState(false);
-  const [resultado, setRes]   = useState(null);
+  const [tipo, setTipo]           = useState("SERVICIO_TECNICO");
+  const [empSel, setEmpSel]       = useState("PINVERDE");
+  const [filas, setFilas]         = useState([]);
+  const [nombreArch, setNombre]   = useState("");
+  const [pegado, setPegado]       = useState("");
+  const [an, setAn]               = useState(null);
+  const [analizando, setAnalizando] = useState(false);
+  const [incluirDudosos, setIncDud] = useState(false);
+  const [loading, setLoading]     = useState(false);
+  const [resultado, setRes]       = useState(null);
+  const [errLectura, setErrLect]  = useState("");
 
-  const COLS = ["tipo_proceso","numero_serie","razon_social","rut","telefono","rubro",
-    "empresa_id","departamento","localidad","direccion","prioridad","franja_horaria",
-    "sla_horas","descripcion","observaciones","tier"];
+  const cfg = BK_TIPOS[tipo];
 
-  const parsear = (texto) => {
-    const lineas = texto.trim().split("\n").filter(l=>l.trim());
-    if(!lineas.length) return [];
-    const headers = lineas[0].split(";").map(h=>h.trim().toLowerCase().replace(/ /g,"_"));
-    return lineas.slice(1).map(linea=>{
-      const vals = linea.split(";").map(v=>v.trim());
-      const obj = {};
-      headers.forEach((h,i)=>{ if(vals[i]) obj[h]=vals[i]; });
-      return obj;
-    });
-  };
-
-  const handleFile = (e) => {
-    const file = e.target.files[0];
+  const leerArchivo = async (e) => {
+    const file = e.target.files?.[0];
     if(!file) return;
-    const reader = new FileReader();
-    reader.onload = ev => {
-      const texto = ev.target.result;
-      setCsv(texto);
-      setPreview(parsear(texto).slice(0,5));
-    };
-    reader.readAsText(file);
+    setErrLect(""); setRes(null); setNombre(file.name); setPegado("");
+    try{
+      if(/\.(xlsx|xls)$/i.test(file.name)){
+        const XLSX = await import("xlsx");
+        const wb = XLSX.read(await file.arrayBuffer(), {type:"array", cellDates:true});
+        const ws = wb.Sheets[wb.SheetNames[0]];
+        setFilas(XLSX.utils.sheet_to_json(ws, {defval:"", raw:true}));
+      } else {
+        setFilas(bkParseTexto(await file.text()));
+      }
+    }catch(ex){ setErrLect("No se pudo leer el archivo: "+ex.message); setFilas([]); }
   };
+
+  const usarPegado = (txt) => {
+    setPegado(txt); setNombre(""); setRes(null); setErrLect("");
+    setFilas(bkParseTexto(txt));
+  };
+
+  // Analiza las filas: normaliza, valida, detecta duplicados y calcula el SLA.
+  useEffect(()=>{
+    let cancelado = false;
+    (async()=>{
+      if(!filas.length){ setAn(null); return; }
+      setAnalizando(true);
+      const feriados = await cargarFeriados();
+      const slaCfg   = await cargarSlaDias();
+      const diasHab  = slaCfg[tipo] || 3;
+      const ahora    = new Date();
+      const target   = empSel==="TODAS" ? null : EMPRESAS.find(e=>e.codigo===empSel);
+
+      const claves = new Set(Object.keys(filas[0]||{}).map(bkNorm));
+      const faltan = cfg.criticas.filter(c=>!claves.has(c));
+      if(faltan.length){
+        if(!cancelado){ setAn({faltan, items:[], resumen:{}}); setAnalizando(false); }
+        return;
+      }
+
+      const vistos = new Set();
+      const items = filas.map((raw,i)=>{
+        const r = {}; Object.entries(raw).forEach(([k,v])=>{ r[bkNorm(k)] = v; });
+        const g = (...ks)=>{ for(const k of ks){ const v=bkTxt(r[k]); if(v) return v; } return ""; };
+        const dep = bkDepto(g("departamento"));
+        const loc = g("localidad");
+        const f   = bkFecha(r.creacion ?? r.fchcreacion);
+        const terminal = g("terminal");
+        const etiquetas = g("etiquetas");
+
+        let id_externo = "", cliente="", telefono="", serie="", rubro="", tier="", modelo="", desc="", extra={};
+        if(tipo==="INSTALACION"){
+          id_externo = terminal && f ? `INS-${terminal}-${f.toISOString().slice(0,16).replace(/[-:T]/g,"")}` : "";
+          cliente = g("razonsocial","alias"); telefono = g("tel","telefono");
+          serie = g("serieinstalada","serie"); rubro = g("tipoactividad"); tier = g("tier"); modelo = g("modelo");
+          desc = [`Terminal: ${terminal}`, g("alias")&&`Alias: ${g("alias")}`, modelo&&`Modelo: ${modelo}`,
+                  g("dispositivo")&&`Dispositivo: ${g("dispositivo")}`, g("vendedor")&&`Vendedor: ${g("vendedor")}`,
+                  g("sim")&&`SIM: ${g("sim")}`].filter(Boolean).join("\n");
+          extra = {alias:g("alias"), dispositivo:g("dispositivo"), vendedor:g("vendedor"), sim:g("sim"),
+                   cp:g("cp"), estado_sgts:g("estado"), fecha_version:bkTxt(r.fechaversion), ultimo_ic:bkTxt(r.ultimoic),
+                   ult_inicializacion:bkTxt(r.ultinicializacion)};
+        } else {
+          id_externo = g("id");
+          cliente = g("cliente"); serie = g("serie");
+          telefono = g("telefonost") || g("telefono");
+          desc = [terminal&&`Terminal: ${terminal}`,
+                  g("problemaaparente")&&`Problema aparente: ${g("problemaaparente")}`,
+                  g("detalle")&&`Detalle: ${g("detalle")}`,
+                  etiquetas&&`Etiquetas: ${etiquetas}`].filter(Boolean).join("\n");
+          extra = {estado_sgts:g("estado"), problema_aparente:g("problemaaparente"), detalle:g("detalle"),
+                   telefono_cliente:g("telefono"), telefono_st:g("telefonost")};
+        }
+
+        const {zonas, dudoso} = bkZonas(dep, loc);
+        let empresa = null;
+        if(target) empresa = zonas.some(z=>target.deps.includes(z)) ? target : null;
+        else       empresa = EMPRESAS.find(e=>e.deps.some(d=>zonas.includes(d))) || null;
+
+        let estado_imp = "nuevo", motivo = "";
+        const estadoSgts = bkNorm(g("estado"));
+        if(cfg.conId && !id_externo){ estado_imp="error"; motivo="Sin ID"; }
+        else if(!f){ estado_imp="error"; motivo="Fecha de creación inválida"; }
+        else if(tipo==="INSTALACION" && !terminal){ estado_imp="error"; motivo="Sin terminal"; }
+        else if(!dep){ estado_imp="error"; motivo="Sin departamento"; }
+        else if(cfg.filtraEstado && estadoSgts!=="enproceso"){ estado_imp="descartado"; motivo=`Estado "${g("estado")||"vacío"}"`; }
+        else if(!empresa){ estado_imp="fuera"; motivo=`${dep}${loc?" · "+loc:""}`; }
+        else if(dudoso){ estado_imp="dudoso"; motivo=`Localidad no reconocida: ${loc||"(vacía)"}`; }
+        else if(vistos.has(id_externo)){ estado_imp="dup_archivo"; motivo="Repetido en el archivo"; }
+        if(id_externo && ["nuevo","dudoso"].includes(estado_imp)) vistos.add(id_externo);
+
+        let deadline=null, vencido=false;
+        if(f){
+          const dl = sumarDiasHabiles(f, diasHab, feriados); dl.setHours(23,59,59,999);
+          deadline = dl; vencido = dl < ahora;
+        }
+
+        const registro = (estado_imp==="nuevo"||estado_imp==="dudoso") ? {
+          tipo_proceso:tipo, estado:"PENDIENTE", prioridad:"MEDIUM",
+          empresa_id: empresa?.codigo || null, id_externo,
+          razon_social:cliente||null, rut:g("rut")||null, telefono:telefono||null,
+          rubro:rubro||null, tier:tier||null, departamento:dep, localidad:loc||null,
+          direccion:g("direccion")||null, numero_serie:serie||null, obs_modelo:modelo||null,
+          descripcion:desc||null,
+          metadata:{origen:"SGTS", terminal, etiquetas, creacion_sgts:f.toISOString(), ...extra},
+          sla_horas:diasHab*8, sla_dias_habiles:diasHab, sla_deadline:deadline.toISOString(),
+          creado_por:user?.id||null,
+          created_at:f.toISOString(), updated_at:new Date().toISOString(),
+          historial:[{id:Date.now()+i,tipo:"CREACION",
+            texto:`Importado de SGTS${id_externo?` (ID ${id_externo})`:""} · SLA: ${diasHab} días hábiles desde ${f.toLocaleDateString("es-UY")}`,
+            usuario:user?.email, ts:new Date().toISOString()}],
+        } : null;
+
+        return {i, id_externo, cliente, dep, loc, f, estado_imp, motivo, deadline, vencido, registro, terminal};
+      });
+
+      // Duplicados contra la base
+      const ids = items.filter(x=>x.registro && x.id_externo).map(x=>x.id_externo);
+      const existentes = new Set();
+      for(let k=0;k<ids.length;k+=150){
+        const {data} = await supabase.from("casos").select("id_externo").in("id_externo", ids.slice(k,k+150));
+        (data||[]).forEach(d=>existentes.add(d.id_externo));
+      }
+      items.forEach(x=>{
+        if(x.registro && existentes.has(x.id_externo)){ x.estado_imp="dup_bd"; x.motivo="Ya está cargado"; x.registro=null; }
+      });
+
+      const resumen = {};
+      items.forEach(x=>{ resumen[x.estado_imp]=(resumen[x.estado_imp]||0)+1; });
+      const locsDudosas = [...new Set(items.filter(x=>x.estado_imp==="dudoso").map(x=>x.loc||"(vacía)"))];
+      if(!cancelado){ setAn({faltan:[], items, resumen, locsDudosas}); setAnalizando(false); }
+    })();
+    return ()=>{ cancelado = true; };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  },[filas, tipo, empSel]);
+
+  const aImportar = an ? an.items.filter(x=>x.estado_imp==="nuevo" || (incluirDudosos && x.estado_imp==="dudoso")) : [];
 
   const importar = async () => {
-    const casos = parsear(csv);
-    if(!casos.length){ toast("Sin datos para importar"); return; }
+    if(!aImportar.length) return;
     setLoading(true);
-    let ok=0, err=0;
-    const ts = new Date().toISOString();
-    for(const c of casos){
-      const slaCfg = await cargarSlaDias();
-      const feriadosSet = await cargarFeriados();
-      const diasHab = slaCfg[c.tipo_proceso] || 3;
-      const dl = sumarDiasHabiles(new Date(), diasHab, feriadosSet);
-      dl.setHours(23,59,59,999);
-      const deadline = dl.toISOString();
-      const slaH = diasHab * 8;
-      const {error} = await supabase.from("casos").insert({
-        ...c,
-        estado:"PENDIENTE",
-        sla_horas:slaH,
-        sla_dias_habiles:diasHab,
-        sla_deadline:deadline,
-        creado_por:user?.email,
-        historial:[{id:Date.now(),tipo:"CREACION",
-          texto:"Caso creado por carga masiva",usuario:user?.email,ts}],
-        created_at:ts, updated_at:ts,
-      });
-      if(error) err++; else ok++;
+    let ok=0; const errores=[];
+    for(let k=0;k<aImportar.length;k+=50){
+      const lote = aImportar.slice(k,k+50);
+      const {error} = await supabase.from("casos").insert(lote.map(x=>x.registro));
+      if(!error){ ok += lote.length; continue; }
+      for(const x of lote){
+        const {error:e2} = await supabase.from("casos").insert(x.registro);
+        if(e2) errores.push({id:x.id_externo, msg:e2.message}); else ok++;
+      }
     }
-    setRes({ok,err,total:casos.length});
+    setRes({ok, errores, total:aImportar.length});
     setLoading(false);
-    if(ok>0) toast(`✓ ${ok} casos importados correctamente`);
-    if(err>0) toast(`⚠ ${err} casos con error`);
+    if(ok>0){ setFilas([]); setAn(null); setNombre(""); setPegado(""); await toast(`✓ ${ok} casos importados`); }
+    if(errores.length) toast(`⚠ ${errores.length} casos con error`);
   };
 
-  const TEMPLATE = "tipo_proceso;numero_serie;razon_social;rut;telefono;rubro;empresa_id;departamento;localidad;direccion;prioridad;franja_horaria;sla_horas;descripcion;observaciones;tier\nSERVICIO_TECNICO;12345678;Comercio Ejemplo;210000000001;099123456;Retail;TRANS;Montevideo;Montevideo;Rivera 1234;MEDIA;FH2 (12-16);4;Equipo no enciende;;T1b";
+  const ETQ = {
+    nuevo:["NUEVOS A IMPORTAR",B.green], dudoso:["LOCALIDAD NO RECONOCIDA",B.yellow],
+    dup_bd:["YA CARGADOS",B.t3], dup_archivo:["REPETIDOS EN EL ARCHIVO",B.t3],
+    descartado:["NO ESTÁN EN PROCESO",B.t3], fuera:["FUERA DE TERRITORIO",B.t3], error:["CON ERROR",B.red],
+  };
+  const card = {background:B.card,border:`1px solid ${B.border}`,padding:16,marginBottom:16};
+  const lbl  = {fontSize:10,color:B.orange,fontWeight:700,letterSpacing:".12em",marginBottom:10};
 
   return (
-    <div style={{maxWidth:700,padding:"0 0 40px"}}>
+    <div style={{maxWidth:820,padding:"0 0 40px"}}>
       <div style={{marginBottom:20}}>
         <div style={{fontSize:9,color:B.t3,fontWeight:700,letterSpacing:".18em"}}>IMPORTACIÓN</div>
-        <h1 style={{fontFamily:"'Orbitron',sans-serif",fontSize:18,fontWeight:900}}>CARGA MASIVA DE CASOS</h1>
+        <h1 style={{fontFamily:"'Orbitron',sans-serif",fontSize:18,fontWeight:900}}>CARGA DE CASOS DESDE SGTS</h1>
       </div>
 
-      {/* Plantilla */}
-      <div style={{background:B.card,border:`1px solid ${B.border}`,padding:16,marginBottom:16}}>
-        <div style={{fontSize:10,color:B.orange,fontWeight:700,letterSpacing:".12em",marginBottom:10}}>◈ PLANTILLA CSV</div>
-        <div style={{fontSize:12,color:B.t2,marginBottom:12,lineHeight:1.6}}>
-          Descargá la plantilla, completá los datos y subí el archivo. Separador: punto y coma (;)
+      <div style={card}>
+        <div style={lbl}>◈ 1 · TIPO DE ARCHIVO</div>
+        <div style={{display:"flex",gap:8,flexWrap:"wrap",marginBottom:14}}>
+          {Object.entries(BK_TIPOS).map(([k,t])=>(
+            <button key={k} onClick={()=>{setTipo(k);setRes(null);}}
+              style={{background:tipo===k?B.orange:B.deep,color:tipo===k?"#000":B.t1,
+                border:`1px solid ${tipo===k?B.orange:B.border}`,cursor:"pointer",padding:"9px 16px",
+                fontSize:12,fontWeight:700,borderRadius:2}}>{t.icono} {t.label}</button>
+          ))}
         </div>
-        <button onClick={()=>{
-          const blob = new Blob([TEMPLATE],{type:"text/csv"});
-          const a = document.createElement("a");
-          a.href = URL.createObjectURL(blob);
-          a.download = "plantilla_casos_boolean.csv";
-          a.click();
-        }} style={{background:B.deep,border:`1px solid ${B.border}`,color:B.t1,
-          cursor:"pointer",padding:"10px 20px",fontSize:13,fontWeight:700,borderRadius:2}}>
-          ⬇ DESCARGAR PLANTILLA
-        </button>
+        <div style={{fontSize:11,color:B.t3,marginBottom:6}}>REPRESENTANTE (solo se cargan casos de su territorio)</div>
+        <select className="field" value={empSel} onChange={e=>{setEmpSel(e.target.value);setRes(null);}} style={{maxWidth:320}}>
+          {EMPRESAS.map(e=><option key={e.codigo} value={e.codigo}>{e.nombre} — {e.deps.join(", ")}</option>)}
+          <option value="TODAS">Todos (asignar según territorio)</option>
+        </select>
+        <div style={{fontSize:11,color:B.t3,marginTop:10,lineHeight:1.6}}>
+          {cfg.filtraEstado
+            ? "Solo se cargan las filas con Estado = En Proceso. Los casos ya cargados (mismo ID) se omiten."
+            : "Instalaciones no trae ID: se evita duplicar con Terminal + fecha de creación."}
+        </div>
       </div>
 
-      {/* Subir archivo */}
-      <div style={{background:B.card,border:`1px solid ${B.border}`,padding:16,marginBottom:16}}>
-        <div style={{fontSize:10,color:B.orange,fontWeight:700,letterSpacing:".12em",marginBottom:12}}>◈ SUBIR ARCHIVO</div>
-        <input type="file" accept=".csv,.txt" onChange={handleFile}
-          style={{fontSize:13,color:B.t1,marginBottom:12,display:"block"}}/>
-        {preview.length>0&&(
-          <div>
-            <div style={{fontSize:10,color:B.t3,marginBottom:8}}>Vista previa (primeras {preview.length} filas):</div>
-            <div style={{overflowX:"auto"}}>
-              <table><thead><tr>{Object.keys(preview[0]).map(k=><th key={k}>{k}</th>)}</tr></thead>
-                <tbody>{preview.map((r,i)=><tr key={i}>{Object.values(r).map((v,j)=><td key={j}>{v}</td>)}</tr>)}</tbody>
-              </table>
-            </div>
-          </div>
-        )}
+      <div style={card}>
+        <div style={lbl}>◈ 2 · ARCHIVO</div>
+        <input type="file" accept=".xlsx,.xls,.csv,.txt,.tsv" onChange={leerArchivo}
+          style={{fontSize:13,color:B.t1,marginBottom:10,display:"block"}}/>
+        {nombreArch&&<div style={{fontSize:11,color:B.t2,marginBottom:8}}>Archivo: {nombreArch} · {filas.length} filas</div>}
+        <div style={{fontSize:11,color:B.t3,margin:"8px 0 6px"}}>…o pegá acá las filas copiadas desde Excel (con la fila de encabezados):</div>
+        <textarea className="field" rows={4} value={pegado} onChange={e=>usarPegado(e.target.value)}
+          placeholder="ID	Estado	Cliente	RUT	..." style={{width:"100%",fontFamily:"monospace",fontSize:11}}/>
+        {errLectura&&<div style={{color:B.red,fontSize:12,marginTop:8}}>{errLectura}</div>}
       </div>
+
+      {analizando&&<div style={{...card,fontSize:12,color:B.t2}}>Analizando…</div>}
+
+      {an&&an.faltan.length>0&&(
+        <div style={{...card,borderLeft:`3px solid ${B.red}`}}>
+          <div style={{fontSize:13,fontWeight:700,color:B.red,marginBottom:6}}>El archivo no parece de tipo "{cfg.label}"</div>
+          <div style={{fontSize:12,color:B.t2,lineHeight:1.6}}>
+            Faltan las columnas: {an.faltan.join(", ")}.<br/>
+            Columnas detectadas: {Object.keys(filas[0]||{}).join(", ")}
+          </div>
+        </div>
+      )}
+
+      {an&&an.faltan.length===0&&!analizando&&(
+        <>
+          <div style={card}>
+            <div style={lbl}>◈ 3 · QUÉ VA A PASAR ({an.items.length} filas)</div>
+            <div style={{display:"flex",gap:10,flexWrap:"wrap"}}>
+              {Object.entries(ETQ).filter(([k])=>an.resumen[k]).map(([k,[t,c]])=>(
+                <div key={k} style={{background:B.deep,border:`1px solid ${B.border}`,padding:"10px 14px",minWidth:120}}>
+                  <div style={{fontFamily:"'Orbitron',sans-serif",fontSize:22,fontWeight:900,color:c}}>{an.resumen[k]}</div>
+                  <div style={{fontSize:9,color:B.t3,letterSpacing:".08em"}}>{t}</div>
+                </div>
+              ))}
+            </div>
+            {an.resumen.dudoso>0&&(
+              <label style={{display:"flex",gap:8,alignItems:"flex-start",marginTop:14,fontSize:12,color:B.t2,cursor:"pointer"}}>
+                <input type="checkbox" checked={incluirDudosos} onChange={e=>setIncDud(e.target.checked)} style={{marginTop:3}}/>
+                <span>Incluir también los {an.resumen.dudoso} casos de Canelones cuya localidad no está en la lista de zonas
+                  ({an.locsDudosas.slice(0,8).join(", ")}{an.locsDudosas.length>8?"…":""}). Pueden pertenecer a otra zona de Canelones.</span>
+              </label>
+            )}
+            {aImportar.filter(x=>x.vencido).length>0&&(
+              <div style={{fontSize:11,color:B.yellow,marginTop:12}}>
+                ⚠ {aImportar.filter(x=>x.vencido).length} de los casos a importar ya están fuera de SLA (el plazo corre desde la creación en SGTS).
+              </div>
+            )}
+          </div>
+
+          {aImportar.length>0&&(
+            <div style={card}>
+              <div style={lbl}>◈ VISTA PREVIA (primeros {Math.min(8,aImportar.length)}) — verificá fechas y datos</div>
+              <div style={{overflowX:"auto"}}>
+                <table><thead><tr><th>ID</th><th>Cliente</th><th>Depto · Localidad</th><th>Creación SGTS</th><th>Vence SLA</th></tr></thead>
+                  <tbody>{aImportar.slice(0,8).map(x=>(
+                    <tr key={x.i}>
+                      <td>{x.id_externo}</td><td>{x.cliente}</td><td>{x.dep}{x.loc?` · ${x.loc}`:""}</td>
+                      <td>{x.f.toLocaleString("es-UY",{timeZone:"America/Montevideo"})}</td>
+                      <td style={{color:x.vencido?B.red:B.t1}}>{x.deadline.toLocaleDateString("es-UY")}{x.vencido?" (vencido)":""}</td>
+                    </tr>))}
+                  </tbody></table>
+              </div>
+            </div>
+          )}
+
+          {an.items.filter(x=>["error","fuera","descartado"].includes(x.estado_imp)).length>0&&(
+            <details style={card}>
+              <summary style={{cursor:"pointer",fontSize:12,color:B.t2}}>Ver filas que no se cargan y por qué</summary>
+              <div style={{overflowX:"auto",marginTop:10}}>
+                <table><thead><tr><th>Fila</th><th>ID</th><th>Situación</th><th>Detalle</th></tr></thead>
+                  <tbody>{an.items.filter(x=>["error","fuera","descartado"].includes(x.estado_imp)).slice(0,40).map(x=>(
+                    <tr key={x.i}><td>{x.i+2}</td><td>{x.id_externo||x.terminal}</td><td>{ETQ[x.estado_imp][0]}</td><td>{x.motivo}</td></tr>))}
+                  </tbody></table>
+              </div>
+            </details>
+          )}
+        </>
+      )}
 
       {resultado&&(
-        <div style={{background:B.card,border:`1px solid ${B.border}`,padding:16,marginBottom:16}}>
-          <div style={{fontSize:13,fontWeight:700,color:B.t1,marginBottom:8}}>Resultado de importación</div>
+        <div style={card}>
+          <div style={{fontSize:13,fontWeight:700,color:B.t1,marginBottom:8}}>Resultado de la importación</div>
           <div style={{display:"flex",gap:16}}>
             <div style={{textAlign:"center"}}>
               <div style={{fontFamily:"'Orbitron',sans-serif",fontSize:28,color:B.green,fontWeight:900}}>{resultado.ok}</div>
               <div style={{fontSize:10,color:B.t3}}>IMPORTADOS</div>
             </div>
             <div style={{textAlign:"center"}}>
-              <div style={{fontFamily:"'Orbitron',sans-serif",fontSize:28,color:resultado.err>0?B.red:B.t3,fontWeight:900}}>{resultado.err}</div>
+              <div style={{fontFamily:"'Orbitron',sans-serif",fontSize:28,color:resultado.errores.length>0?B.red:B.t3,fontWeight:900}}>{resultado.errores.length}</div>
               <div style={{fontSize:10,color:B.t3}}>ERRORES</div>
             </div>
           </div>
+          {resultado.errores.slice(0,10).map((e,i)=>(
+            <div key={i} style={{fontSize:11,color:B.red,marginTop:6}}>{e.id}: {e.msg}</div>
+          ))}
         </div>
       )}
 
-      {preview.length>0&&(
-        <Bb label={loading?`IMPORTANDO...`:`⬆ IMPORTAR ${parsear(csv).length} CASOS`}
-          onClick={importar} disabled={loading} full/>
+      {an&&an.faltan.length===0&&aImportar.length>0&&(
+        <Bb label={loading?"IMPORTANDO...":`⬆ IMPORTAR ${aImportar.length} CASOS`} onClick={importar} disabled={loading} full/>
       )}
     </div>
   );
